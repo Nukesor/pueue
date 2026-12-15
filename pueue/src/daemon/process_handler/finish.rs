@@ -18,9 +18,9 @@ pub fn handle_finished_tasks(settings: &Settings, state: &mut LockedState) {
         return;
     }
 
-    for ((task_id, group, worker_id), error) in finished.iter() {
+    for ((task_id, group, worker_id), finished_child) in finished {
         let (enqueued_at, start) = {
-            let task = state.tasks().get(task_id).unwrap();
+            let task = state.tasks().get(&task_id).unwrap();
             // Get the enqueued_at/start times from the current state.
             match task.status {
                 TaskStatus::Running { enqueued_at, start }
@@ -35,18 +35,18 @@ pub fn handle_finished_tasks(settings: &Settings, state: &mut LockedState) {
 
         // Handle std::io errors on child processes.
         // I have never seen something like this, but it might happen.
-        if let Some(error) = error {
+        if let FinishedChild::Errored(error) = finished_child {
             let (_taks_id, _child) = state
                 .children
                 .0
-                .get_mut(group)
+                .get_mut(&group)
                 .expect("Worker group must exist when handling finished tasks.")
-                .remove(worker_id)
+                .remove(&worker_id)
                 .expect("Errored child went missing while handling finished task.");
 
             // Update the tasks's state and return a clone for callback handling.
             let task = {
-                let task = state.tasks_mut().get_mut(task_id).unwrap();
+                let task = state.tasks_mut().get_mut(&task_id).unwrap();
 
                 task.status = TaskStatus::Done {
                     enqueued_at,
@@ -65,33 +65,26 @@ pub fn handle_finished_tasks(settings: &Settings, state: &mut LockedState) {
             continue;
         }
 
+        let FinishedChild::Exited(exit_status) = finished_child else {
+            unreachable!();
+        };
+
         // Handle any tasks that exited with some kind of exit code
-        let (_task_id, mut child) = state
+        //
+        // Reuse the status already returned by try_wait() instead of calling
+        // wait() again. On Windows, a JobObject completion notification is
+        // consumed by try_wait(), so a second wait() can block forever (#690).
+        let (_task_id, _child) = state
             .children
             .0
-            .get_mut(group)
+            .get_mut(&group)
             .expect("Worker group must exist when handling finished tasks.")
-            .remove(worker_id)
-            .expect("Child of task {} went away while handling finished task.");
-
-        // Get the exit code of the child.
-        // Errors really shouldn't happen in here, since we already checked if it's finished
-        // with try_wait() before.
-        let exit_code_result = child.wait();
-        let exit_code = exit_code_result
-            .context(format!(
-                "Failed on wait() for finished task {task_id} with error: {error:?}"
-            ))
-            .unwrap()
-            .code();
+            .remove(&worker_id)
+            .expect("Child went away while handling finished task.");
 
         // Processes with exit code 0 exited successfully
         // Processes with `None` have been killed by a Signal
-        let result = match exit_code {
-            Some(0) => TaskResult::Success,
-            Some(exit_code) => TaskResult::Failed(exit_code),
-            None => TaskResult::Killed,
-        };
+        let result = task_result_from_status(exit_status);
 
         info!("Task {task_id} finished with result: {result:?}");
 
@@ -99,7 +92,7 @@ pub fn handle_finished_tasks(settings: &Settings, state: &mut LockedState) {
         let task = {
             let task = state
                 .tasks_mut()
-                .get_mut(task_id)
+                .get_mut(&task_id)
                 .expect("Task was removed before child process has finished!");
 
             task.status = TaskStatus::Done {
@@ -124,32 +117,91 @@ pub fn handle_finished_tasks(settings: &Settings, state: &mut LockedState) {
             .map(|group| group.status == GroupStatus::Reset)
             .unwrap_or(true)
         {
-            clean_log_handles(*task_id, &settings.shared.pueue_directory());
+            clean_log_handles(task_id, &settings.shared.pueue_directory());
         }
     }
 
     ok_or_shutdown!(settings, state, state.save(settings));
 }
 
+enum FinishedChild {
+    Exited(std::process::ExitStatus),
+    Errored(std::io::Error),
+}
+
 /// Gather all finished tasks and sort them by finished and errored.
-/// Returns a list of finished task ids and whether they errored or not.
-fn get_finished(state: &mut LockedState) -> Vec<((usize, String, usize), Option<std::io::Error>)> {
+/// Returns the task ids together with the status returned by try_wait().
+fn get_finished(state: &mut LockedState) -> Vec<((usize, String, usize), FinishedChild)> {
     let mut finished = Vec::new();
     for (group, children) in state.children.0.iter_mut() {
         for (worker_id, (task_id, child)) in children.iter_mut() {
             match child.try_wait() {
                 // Handle a child error.
                 Err(error) => {
-                    finished.push(((*task_id, group.clone(), *worker_id), Some(error)));
+                    finished.push((
+                        (*task_id, group.clone(), *worker_id),
+                        FinishedChild::Errored(error),
+                    ));
                 }
                 // Child process did not exit yet
                 Ok(None) => continue,
-                Ok(_exit_status) => {
-                    finished.push(((*task_id, group.clone(), *worker_id), None));
+                Ok(Some(exit_status)) => {
+                    finished.push((
+                        (*task_id, group.clone(), *worker_id),
+                        FinishedChild::Exited(exit_status),
+                    ));
                 }
             }
         }
     }
 
     finished
+}
+
+fn task_result_from_status(exit_status: std::process::ExitStatus) -> TaskResult {
+    match exit_status.code() {
+        Some(0) => TaskResult::Success,
+        Some(exit_code) => TaskResult::Failed(exit_code),
+        None => TaskResult::Killed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::task_result_from_status;
+    use pueue_lib::TaskResult;
+
+    #[cfg(unix)]
+    #[test]
+    fn maps_unix_exit_status_to_task_result() {
+        use std::os::unix::process::ExitStatusExt;
+
+        assert_eq!(
+            task_result_from_status(std::process::ExitStatus::from_raw(0)),
+            TaskResult::Success
+        );
+        assert_eq!(
+            task_result_from_status(std::process::ExitStatus::from_raw(3 << 8)),
+            TaskResult::Failed(3)
+        );
+        assert_eq!(
+            task_result_from_status(std::process::ExitStatus::from_raw(9)),
+            TaskResult::Killed
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn maps_windows_exit_status_to_task_result() {
+        use std::os::windows::process::ExitStatusExt;
+
+        assert_eq!(
+            task_result_from_status(std::process::ExitStatus::from_raw(0)),
+            TaskResult::Success
+        );
+        assert_eq!(
+            task_result_from_status(std::process::ExitStatus::from_raw(3)),
+            TaskResult::Failed(3)
+        );
+    }
 }
